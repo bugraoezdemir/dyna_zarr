@@ -41,12 +41,29 @@ def pytest_sessionstart(session):
             _lowering._scipy_sums_agree()
 
 
+def _uses_zarrista(item) -> bool:
+    """The test needs the zarrista backend: marked ``zarrista``, or one of its parameters
+    is the backend name "zarrista" (``@pytest.mark.parametrize("backend", [..."zarrista"])``)."""
+    if item.get_closest_marker("zarrista") is not None:
+        return True
+    callspec = getattr(item, "callspec", None)
+    return callspec is not None and any(v == "zarrista" for v in callspec.params.values())
+
+
 def pytest_runtest_setup(item):
-    """``scipy_sums``: the test compares the engine's weighted sums (correlate1d, the
+    """``zarrista``: zarrista is an optional extra (``dyna-zarr[zarrista]``); without it
+    the tests that write or read through it skip, rather than fail with dyna's
+    "the zarrista backend requires the 'zarrista' package" (66 of them did, 2026-11-30).
+
+    ``scipy_sums``: the test compares the engine's weighted sums (correlate1d, the
     Gaussians, the n-D correlate) with scipy's, or needs such a filter lowered. Where
     this scipy's build rounds them otherwise (scipy 1.10 on macOS arm64), dyna keeps
     the Python path for those filters (_lowering._scipy_sums_agree), and the test has
     nothing to compare. test_engine_filters checks that the reference builds agree."""
+    if _uses_zarrista(item):
+        from dyna_zarr.backends.zarrista_backend import ZARRISTA_AVAILABLE
+        if not ZARRISTA_AVAILABLE:
+            pytest.skip("needs the optional zarrista backend: pip install 'dyna-zarr[zarrista]'")
     if item.get_closest_marker("scipy_sums") is None:
         return
     from dyna_zarr import _lowering
