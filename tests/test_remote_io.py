@@ -20,7 +20,7 @@ import numpy as np
 import pytest
 
 from dyna_zarr import Codecs, DynamicArray, io, operations as ops
-from dyna_zarr.backends.zarrista_backend import UnsupportedByBackend
+from dyna_zarr.backends.zarrista_backend import ZARRISTA_AVAILABLE, UnsupportedByBackend
 from dyna_zarr.io import _ts_kvstore
 
 
@@ -85,9 +85,12 @@ def test_same_settings_from_every_backend_and_location(tmp_path, bucket, variant
     local, remote = str(tmp_path / "a.zarr"), f"s3://{name}/a.zarr"
     _write(DynamicArray(X), local, **kw)
     _write(DynamicArray(X), remote, storage_options=opts, **kw)
+    # without the optional zarrista backend, TensorStore's local and remote reads are
+    # still compared
+    backends = ("tensorstore",) + (("zarrista",) if ZARRISTA_AVAILABLE else ())
     seen = {f"{loc}/{b}": _settings(io.read(url, backend=b, storage_options=so))
             for loc, url, so in (("local", local, None), ("s3", remote, opts))
-            for b in ("tensorstore", "zarrista")}
+            for b in backends}
     assert len(set(seen.values())) == 1, seen
     fmt, codecs, shards, chunks = next(iter(seen.values()))
     assert fmt == kw["zarr_format"] and chunks == (4, 8, 8)
