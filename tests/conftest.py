@@ -43,11 +43,14 @@ def pytest_sessionstart(session):
 
 def _uses_zarrista(item) -> bool:
     """The test needs the zarrista backend: marked ``zarrista``, or one of its parameters
-    is the backend name "zarrista" (``@pytest.mark.parametrize("backend", [..."zarrista"])``)."""
+    is the backend name "zarrista" (``@pytest.mark.parametrize("backend", [..."zarrista"])``).
+    Only string parameters are compared: ``array == "zarrista"`` is an array, whose truth
+    value raises."""
     if item.get_closest_marker("zarrista") is not None:
         return True
     callspec = getattr(item, "callspec", None)
-    return callspec is not None and any(v == "zarrista" for v in callspec.params.values())
+    return callspec is not None and any(
+        isinstance(v, str) and v == "zarrista" for v in callspec.params.values())
 
 
 def pytest_runtest_setup(item):
