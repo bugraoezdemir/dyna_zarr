@@ -25,7 +25,7 @@ mod window;
 
 pub use correlate::{correlate1d, correlate1d_on, correlate1d_stepped, pass_bytes, Span};
 pub use gaussian::{gaussian_filter, gaussian_weights, numpy_sum, radius};
-pub use label::{label, label_bytes};
+pub use label::{label, label_bytes, label_into};
 pub use ndcorrelate::{correlate_on, Correlate};
 pub use pass::{separable, terms, Combine, Line, Pass};
 pub use rank::{rank_filter_on, RankFilter, Select};

@@ -38,22 +38,51 @@ def _engine_label(fg, connectivity):
     return np.frombuffer(b, dtype=np.uint32).reshape(fg.shape), n
 
 
+def _engine_label_into(fg, connectivity):
+    # stale content in the output must not leak into the labels
+    out = np.full(fg.shape, 7, dtype=np.uint32)
+    n = core.filters.label_into(np.ascontiguousarray(fg), connectivity, out)
+    return out, n
+
+
+LABELERS = [_engine_label]
+if hasattr(core.filters, "label_into"):  # Workplan WP17, task CC2
+    LABELERS.append(_engine_label_into)
+
+
+@pytest.mark.parametrize("labeler", LABELERS)
 @pytest.mark.parametrize("shape", [(1,), (17,), (1, 9), (13, 11), (2, 1, 7), (9, 10, 11),
-                                   (3, 4, 5, 6), (64, 64)])
-@pytest.mark.parametrize("density", [0.1, 0.45, 0.6, 0.95])
-def test_labels_equal_scipy(shape, density):
-    """Every connectivity of the rank, sparse to dense masks: scipy's labels and count."""
+                                   (3, 4, 5, 6), (64, 64), (2, 3, 2, 3, 4), (40, 41, 39)])
+@pytest.mark.parametrize("density", [0.1, 0.3, 0.45, 0.6, 0.95, 1.0])
+def test_labels_equal_scipy(shape, density, labeler):
+    """Every connectivity of the rank, sparse to dense masks: scipy's labels and count.
+    Rank 5 takes the labeler's plain scan, ranks 1-4 its pruned one."""
     rng = np.random.default_rng(int(density * 100) + len(shape))
     fg = rng.random(shape) < density
     for connectivity in range(0, len(shape) + 1):
         struct = ndi.generate_binary_structure(len(shape), connectivity)
         want, n = ndi.label(fg, structure=struct)
-        got, m = _engine_label(fg, connectivity)
+        got, m = labeler(fg, connectivity)
         assert m == n, connectivity
         np.testing.assert_array_equal(got.astype(np.int64), want, err_msg=f"{connectivity}")
 
 
-def test_spirals_and_late_merges_number_as_scipy():
+@pytest.mark.parametrize("labeler", LABELERS)
+def test_blobs_equal_scipy(labeler):
+    """Smooth blobs, the masks of real segmentations: large connected regions with holes."""
+    rng = np.random.default_rng(3)
+    f = ndi.gaussian_filter(rng.standard_normal((24, 60, 70)), 1.5)
+    for q in (0.2, 0.5, 0.8):
+        fg = f > np.quantile(f, 1 - q)
+        for c in (1, 2, 3):
+            want, n = ndi.label(fg, structure=ndi.generate_binary_structure(3, c))
+            got, m = labeler(fg, c)
+            assert m == n
+            np.testing.assert_array_equal(got.astype(np.int64), want)
+
+
+@pytest.mark.parametrize("labeler", LABELERS)
+def test_spirals_and_late_merges_number_as_scipy(labeler):
     """Components that merge late in the scan (U shapes, spirals) keep scipy's order."""
     fg = np.zeros((40, 40), bool)
     for k in range(0, 20, 4):
@@ -62,9 +91,22 @@ def test_spirals_and_late_merges_number_as_scipy():
     fg[::7, ::5] = True
     for c in (1, 2):
         want, n = ndi.label(fg, structure=ndi.generate_binary_structure(2, c))
-        got, m = _engine_label(fg, c)
+        got, m = labeler(fg, c)
         assert m == n
         np.testing.assert_array_equal(got.astype(np.int64), want)
+
+
+@pytest.mark.skipif(not hasattr(core.filters, "label_into"), reason="no label_into")
+def test_label_into_refuses_wrong_arrays():
+    fg = np.ones((4, 5), bool)
+    with pytest.raises(ValueError, match="uint32"):
+        core.filters.label_into(fg, 1, np.zeros((4, 5), np.int32))
+    with pytest.raises(ValueError, match="shape"):
+        core.filters.label_into(fg, 1, np.zeros((5, 4), np.uint32))
+    with pytest.raises(ValueError, match="bool or uint8"):
+        core.filters.label_into(fg.astype(np.float32), 1, np.zeros((4, 5), np.uint32))
+    with pytest.raises(ValueError, match="C-contiguous"):
+        core.filters.label_into(np.ones((5, 4), bool).T, 1, np.zeros((4, 5), np.uint32))
 
 
 # ------------------------------------------------------------------------ through dyna

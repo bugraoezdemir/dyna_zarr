@@ -440,6 +440,44 @@ fn label<'py>(
     Ok((pyo3::types::PyBytes::new(py, bytes), n))
 }
 
+/// [`label`] into a NumPy array: the foreground a C-contiguous bool or uint8 array
+/// (nonzero = foreground), the labels written into `output`, a C-contiguous uint32 array
+/// of its shape (no copy of the labels, unlike `label`); the number of components. Runs
+/// without the GIL.
+#[pyfunction]
+fn label_into(
+    py: Python<'_>,
+    foreground: &Bound<'_, PyAny>,
+    connectivity: usize,
+    output: &Bound<'_, PyAny>,
+) -> PyResult<u32> {
+    let (i, o) = (Mem::of(foreground, false)?, Mem::of(output, true)?);
+    checked(&i, &o)?;
+    if i.dtype != "bool" && i.dtype != "uint8" {
+        return Err(FilterError::new_err(format!(
+            "a foreground of {}: bool or uint8",
+            i.dtype
+        )));
+    }
+    if o.dtype != "uint32" {
+        return Err(FilterError::new_err(format!(
+            "an output of {}: uint32",
+            o.dtype
+        )));
+    }
+    let shape = i.shape.clone();
+    let (ia, ib) = i.range();
+    let (oa, ob) = o.range();
+    py.detach(|| {
+        // SAFETY: both buffers stay exported (held by `i` and `o`) for this call, and do
+        // not overlap (`checked`)
+        let fg = unsafe { std::slice::from_raw_parts(ia as *const u8, ib - ia) };
+        let lab = unsafe { elements::<u32>(oa, ob - oa)? };
+        fl::label_into(fg, &shape, connectivity, lab)
+    })
+    .map_err(err)
+}
+
 pub fn module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     let m = PyModule::new(py, "filters")?;
     m.add("FilterError", py.get_type::<FilterError>())?;
@@ -450,6 +488,7 @@ pub fn module(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
     m.add_function(wrap_pyfunction!(rank_filter, &m)?)?;
     m.add_function(wrap_pyfunction!(correlate, &m)?)?;
     m.add_function(wrap_pyfunction!(label, &m)?)?;
+    m.add_function(wrap_pyfunction!(label_into, &m)?)?;
     m.add_function(wrap_pyfunction!(gaussian_weights, &m)?)?;
     m.add_function(wrap_pyfunction!(numpy_sum, &m)?)?;
     Ok(m)
