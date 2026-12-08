@@ -162,6 +162,8 @@ io.write(arr, "out_budgeted.zarr", memory_budget_mb=1024)
 
 By default, output inherits the input's Zarr format, compressor, chunking, and sharding where applicable. For sources without a Zarr layout of their own, dyna-zarr chooses default values for all storage parameters.
 
+The native engine hands freed memory back to the system after 1 ms, so that a write stays within the memory it planned. Reads then spend some time requesting memory again: on a Linux cluster node, a later return (`MIMALLOC_PURGE_DELAY=10`, in milliseconds, set before Python starts) made reads of some masks about 25% faster, while writes used a few MB per thread more than planned. Set it when read speed matters more than the write's memory bound.
+
 ### Chunks versus regions
 
 These parameters control different things:
@@ -271,6 +273,7 @@ The operation set contains around **150 operations**, available as `dyna_zarr.op
 | Differences and scans | `diff`, `gradient`, `cumsum`, `cummax` |
 | Downsampling | `coarsen` |
 | Array creation | `zeros`, `ones`, `full`, `random`, `zeros_like` |
+| Tiled connected components (the steps of [tilewise-ccl](https://github.com/bugraoezdemir/tilewise-ccl)) | `tile_metadata`, `tile_tables`, `label_tiles` |
 | Custom operations | `map_blocks`, `map_overlap`, `reduce` |
 
 

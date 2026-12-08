@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "dyna-zarr-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "dyna-zarr-arrays",
  "dyna-zarr-filters",

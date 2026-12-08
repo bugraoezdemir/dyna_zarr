@@ -17,7 +17,7 @@ where = ["src"]
 
 [project]
 name = "dyna-zarr"
-version = "0.2.0"
+version = "0.2.1"
 description = "A lightweight library for lazy operations on Zarr arrays without task graph overhead"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -75,6 +75,9 @@ classifiers = [
 #   dyna-zarr-core>=0.0.2,<0.1 - dyna's native engine (core/, released with dyna from the
 #     same tag), required since 0.2.0 (Bugra, 2026-11-27): 0.0.1 has no writer, and
 #     _engine.CORE_RANGE refuses it. DYNA_ZARR_ENGINE=0 still runs the Python path.
+#     The floor is 0.0.3 since 0.2.1: its labeler, tile_metadata and tile_tables (Workplan
+#     WP17). dyna still runs on 0.0.2 (it checks for each of them and keeps the Python
+#     path otherwise), so CORE_RANGE stays at 0.0.2.
 # (The unpinned `tensorstore`/`tifffile` used to resolve to 0.1.0 / 0.1.0 at the floor.)
 dependencies = [
     "zarr>=3.1.5",
@@ -83,7 +86,7 @@ dependencies = [
     "scipy>=1.10",
     "tensorstore>=0.1.86",
     "tifffile>=2025.5.21",
-    "dyna-zarr-core>=0.0.2,<0.1",
+    "dyna-zarr-core>=0.0.3,<0.1",
 ]
 
 [project.optional-dependencies]
