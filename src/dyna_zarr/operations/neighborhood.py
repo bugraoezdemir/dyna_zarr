@@ -514,8 +514,130 @@ def label_tiles(mask, tables, tile_shape, connectivity=1, dtype=np.int32):
                             name="label_tiles", block_info=True, align=tile, kernel=kernel))
 
 
+
+def _tile_neighbours(ndim, connectivity):
+    """The directions of the neighbouring tiles ``connectivity`` joins across: every
+    offset in {-1, 0, 1}^ndim with 1 to ``connectivity`` nonzero values, in C order."""
+    import itertools
+    return [off for off in itertools.product((-1, 0, 1), repeat=ndim)
+            if 1 <= sum(1 for v in off if v != 0) <= connectivity]
+
+
+def _narrow(n):
+    """The narrowest unsigned type that holds labels up to ``n``."""
+    for t in (np.uint8, np.uint16, np.uint32):
+        if n <= np.iinfo(t).max:
+            return np.dtype(t)
+    return np.dtype(np.uint64)
+
+
+def _tile_metadata_python(mask, tile, connectivity, properties, max_threads):
+    """tile_metadata on dyna's Python path: scipy per tile, tiles on a thread pool."""
+    import itertools
+    from concurrent.futures import ThreadPoolExecutor
+    from scipy import ndimage as ndi
+    ndim = mask.ndim
+    shape = tuple(int(s) for s in mask.shape)
+    grid = tuple(-(-s // t) for s, t in zip(shape, tile))
+    struct = ndi.generate_binary_structure(ndim, connectivity)
+    offsets = _tile_neighbours(ndim, max(1, int(connectivity)))
+
+    def one(tidx):
+        sl = tuple(slice(i * t, min((i + 1) * t, s)) for i, t, s in zip(tidx, tile, shape))
+        lab, n = ndi.label(np.asarray(mask._read_direct(sl)) > 0, structure=struct)
+        touch = np.zeros(n + 1, dtype=bool)
+        boundaries = {}
+        if n > 0:
+            for off in offsets:
+                nb = tuple(i + o for i, o in zip(tidx, off))
+                if not all(0 <= nb[a] < grid[a] for a in range(ndim)):
+                    continue
+                idx = tuple((0 if o < 0 else lab.shape[a] - 1) if o else slice(None)
+                            for a, o in enumerate(off))
+                slab = np.array(lab[idx], dtype=_narrow(n))
+                if slab.size and slab.max() > 0:
+                    touch[slab.reshape(-1)] = True
+                    boundaries[off] = slab
+            touch[0] = False
+        meta = {"tile_idx": tidx, "n_local": int(n),
+                "touching_ids": np.flatnonzero(touch).astype(np.int64),
+                "boundaries": boundaries}
+        if properties:
+            meta["areas"] = np.bincount(lab.ravel(), minlength=n + 1)[: n + 1].astype(np.int64)
+            lo = np.zeros((n + 1, ndim), dtype=np.int64)
+            hi = np.zeros((n + 1, ndim), dtype=np.int64)
+            for lid, objs in enumerate(ndi.find_objects(lab, max_label=n), start=1):
+                if objs is not None:
+                    lo[lid] = [s_.start + o.start for s_, o in zip(sl, objs)]
+                    hi[lid] = [s_.start + o.stop for s_, o in zip(sl, objs)]
+            meta["bbox_lo"], meta["bbox_hi"] = lo, hi
+        return meta
+
+    tiles = list(itertools.product(*[range(g) for g in grid]))
+    if max_threads > 1 and len(tiles) > 1:
+        with ThreadPoolExecutor(max_workers=max_threads) as ex:
+            return list(ex.map(one, tiles))
+    return [one(t) for t in tiles]
+
+
+def tile_metadata(mask, tile_shape, connectivity=1, properties=False, max_threads=None):
+    """tilewise-ccl's Phase A over a tiled ``mask``, at once (not lazy).
+
+    The mask is cut into tiles of ``tile_shape`` (the last ones clipped at the array's
+    end), and each tile's foreground (``mask > 0``) is labeled on its own as
+    ``scipy.ndimage.label`` labels it with ``generate_binary_structure(ndim,
+    connectivity)``: the local labels :func:`label_tiles` reads again. One dict per tile,
+    in C order of the tile grid:
+
+    - ``tile_idx``: the tile's grid index; ``n_local``: its components;
+    - ``touching_ids``: the local labels on a face toward a neighbouring tile (int64,
+      ascending);
+    - ``boundaries``: for each neighbouring tile that ``connectivity`` joins across and
+      whose face holds foreground, the direction (a tuple of -1 / 0 / 1) -> the tile's
+      labels on that face, in the narrowest unsigned type that holds ``n_local``;
+    - with ``properties``: ``areas`` (int64, n_local + 1 sizes, the background's first)
+      and ``bbox_lo`` / ``bbox_hi`` (int64, (n_local + 1) x ndim, half-open, in the
+      array's coordinates; zero for the background).
+
+    dyna's native engine computes it without the GIL (Workplan WP17, task CC3) when it
+    can read the mask; else scipy per tile. ``max_threads``: tiles at once (default 1)."""
+    tile = tuple(int(t) for t in tile_shape)
+    if len(tile) != mask.ndim or any(t < 1 for t in tile):
+        raise ValueError(f"tile_metadata: tiles of {tile_shape} for an array of shape "
+                         f"{tuple(mask.shape)}")
+    if np.dtype(mask.dtype).kind == "c":
+        raise ValueError(f"tile_metadata: a mask of {np.dtype(mask.dtype)} (complex numbers "
+                         f"have no foreground)")
+    threads = max(1, int(max_threads or 1))
+    from .. import _lowering
+    eng = _lowering.lowered(mask)
+    if eng is None or not hasattr(eng, "tile_metadata"):
+        return _tile_metadata_python(mask, tile, int(connectivity), bool(properties), threads)
+    import itertools
+    ndim = mask.ndim
+    shape = tuple(int(s) for s in mask.shape)
+    grid = [-(-s // t) for s, t in zip(shape, tile)]
+    raw = eng.tile_metadata(list(tile), int(connectivity), bool(properties), threads)
+    items = {1: np.dtype("<u1"), 2: np.dtype("<u2"), 4: np.dtype("<u4")}
+    out = []
+    for tidx, (n, touching, slabs, extents) in zip(
+            itertools.product(*[range(g) for g in grid]), raw):
+        meta = {"tile_idx": tidx, "n_local": int(n),
+                "touching_ids": np.frombuffer(touching, dtype="<u4").astype(np.int64),
+                "boundaries": {tuple(off): np.frombuffer(data, dtype=items[item])
+                               .astype(items[item].newbyteorder("="), copy=False)
+                               .reshape(fshape)
+                               for off, fshape, item, data in slabs}}
+        if extents is not None:
+            areas, lo, hi = (np.frombuffer(b, dtype="<u8").astype(np.int64) for b in extents)
+            meta["areas"] = areas
+            meta["bbox_lo"] = lo.reshape(n + 1, ndim)
+            meta["bbox_hi"] = hi.reshape(n + 1, ndim)
+        out.append(meta)
+    return out
+
 __all__ = [
-    "MapOverlapTransform", "map_overlap", "label_tiles",
+    "MapOverlapTransform", "map_overlap", "label_tiles", "tile_metadata",
     "gaussian_filter", "uniform_filter", "median_filter", "rank_filter", "percentile_filter",
     "minimum_filter", "maximum_filter", "grey_erosion", "grey_dilation",
     "convolve", "correlate",

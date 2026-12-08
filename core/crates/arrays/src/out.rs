@@ -152,6 +152,31 @@ impl<'a> Out<'a> {
         unsafe { self.buf.index_mut(e * item..(e + len as usize) * item) }
     }
 
+    /// The bytes of a region of `region` elements when they are one C-ordered block of
+    /// the destination (every axis after the first one the region spans more than one
+    /// element of is whole in the destination), else None.
+    ///
+    /// # Safety
+    /// The region lies inside the one this Out was given (`check`), which no other
+    /// concurrent read targets; callers write the block from one or several threads,
+    /// each element by one of them.
+    #[allow(clippy::mut_from_ref)]
+    pub(crate) unsafe fn block_mut(&self, region: &[u64]) -> Option<&mut [u8]> {
+        let n = region.len();
+        if n != self.ndim() || region.contains(&0) {
+            return None;
+        }
+        let first = (0..n).find(|&i| region[i] > 1).unwrap_or(n - 1);
+        if (first + 1..n).any(|i| region[i] != self.shape[i] || self.at[i] != 0) {
+            return None;
+        }
+        let strides = self.strides();
+        let e: usize = (0..n).map(|i| self.at[i] as usize * strides[i]).sum();
+        let len = region.iter().product::<u64>() as usize;
+        let item = self.dtype.size();
+        Some(unsafe { self.buf.index_mut(e * item..(e + len) * item) })
+    }
+
     /// Every element of a region of `region` elements set to `value` (one element's
     /// bytes).
     pub(crate) fn fill(&self, region: &[u64], value: &[u8]) {

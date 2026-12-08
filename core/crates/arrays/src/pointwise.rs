@@ -1549,11 +1549,8 @@ impl Pointwise {
             }
             leaves.push(w);
         }
-        let out_t = self.expr.out_t();
-        let size = out_t.size();
-        let mut res = words(n * size);
-        {
-            let bytes = &mut as_bytes_mut(&mut res)[..n * size];
+        let size = self.expr.out_t().size();
+        let compute = |bytes: &mut [u8]| -> Result<(), ReadError> {
             let go = |(k, chunk): (usize, &mut [u8]), s: &mut Scratch| {
                 self.tile(&leaves, k * TILE, chunk.len() / size, s, chunk)
             };
@@ -1563,14 +1560,25 @@ impl Pointwise {
                         .par_chunks_mut(TILE * size)
                         .enumerate()
                         .try_for_each_init(|| self.scratch(), |s, c| go(c, s))
-                })??;
+                })?
             } else {
                 let mut s = self.scratch();
                 for c in bytes.chunks_mut(TILE * size).enumerate() {
                     go(c, &mut s)?;
                 }
+                Ok(())
             }
+        };
+        // SAFETY: the region was checked against `out` (read_into), and no other read
+        // targets it; each tile writes its own elements
+        if let Some(block) = unsafe { out.block_mut(r) } {
+            // the region is one block of the destination: the tiles are computed into
+            // it, without a result buffer and the one-thread copy out of it (which, with
+            // the buffer's zeroing, kept a read from going faster with more threads)
+            return compute(block);
         }
+        let mut res = words(n * size);
+        compute(&mut as_bytes_mut(&mut res)[..n * size])?;
         drop(leaves);
         out.copy_from(r, as_bytes(&res), &c_strides(r, size), size, None);
         Ok(())

@@ -143,37 +143,6 @@ impl TileLabels {
             .fold(0u64, |acc, (i, g)| acc * g + i) as usize
     }
 
-    /// The foreground of a tile's core: `v > 0` in the mask's type.
-    fn foreground(&self, s: &[u64], e: &[u64], threads: usize) -> Result<Vec<u8>, ReadError> {
-        macro_rules! fg {
-            ($t:ty, $zero:expr) => {
-                read_vec::<$t>(self.src.as_ref(), s, e, threads)?
-                    .into_iter()
-                    .map(|v| u8::from(v > $zero))
-                    .collect()
-            };
-        }
-        Ok(match self.src.dtype() {
-            DType::Bool | DType::UInt8 => fg!(u8, 0),
-            DType::Int8 => fg!(i8, 0),
-            DType::Int16 => fg!(i16, 0),
-            DType::Int32 => fg!(i32, 0),
-            DType::Int64 => fg!(i64, 0),
-            DType::UInt16 => fg!(u16, 0),
-            DType::UInt32 => fg!(u32, 0),
-            DType::UInt64 => fg!(u64, 0),
-            DType::Float16 => read_vec::<u16>(self.src.as_ref(), s, e, threads)?
-                .into_iter()
-                .map(|b| u8::from(half::f16::from_bits(b).to_f32() > 0.0))
-                .collect(),
-            DType::Float32 => fg!(f32, 0.0),
-            DType::Float64 => fg!(f64, 0.0),
-            other => {
-                return Err(ReadError::new(format!("a mask of {}", other.name())));
-            }
-        })
-    }
-
     /// Tile `t` labeled and mapped, the part of it inside the region at `start` written
     /// into `out`.
     fn one(
@@ -186,7 +155,7 @@ impl TileLabels {
     ) -> Result<(), ReadError> {
         let n = t.len();
         let (cs, ce) = self.core(t);
-        let fg = self.foreground(&cs, &ce, threads)?;
+        let fg = foreground(self.src.as_ref(), &cs, &ce, threads)?;
         let cshape: Vec<usize> = (0..n).map(|a| (ce[a] - cs[a]) as usize).collect();
         let (lab, count) = fl::label(&fg, &cshape, self.connectivity).map_err(ReadError::filter)?;
         drop(fg);
@@ -251,6 +220,307 @@ impl TileLabels {
         let writing = fl::label_bytes(voxels as usize) + mapped;
         Ok(reading.max(labeling).max(writing) + SMALL)
     }
+}
+
+/// The foreground of the region `s .. e` of `src`: `v > 0` in the mask's type.
+fn foreground(
+    src: &dyn Source,
+    s: &[u64],
+    e: &[u64],
+    threads: usize,
+) -> Result<Vec<u8>, ReadError> {
+    macro_rules! fg {
+        ($t:ty, $zero:expr) => {
+            read_vec::<$t>(src, s, e, threads)?
+                .into_iter()
+                .map(|v| u8::from(v > $zero))
+                .collect()
+        };
+    }
+    Ok(match src.dtype() {
+        DType::Bool | DType::UInt8 => fg!(u8, 0),
+        DType::Int8 => fg!(i8, 0),
+        DType::Int16 => fg!(i16, 0),
+        DType::Int32 => fg!(i32, 0),
+        DType::Int64 => fg!(i64, 0),
+        DType::UInt16 => fg!(u16, 0),
+        DType::UInt32 => fg!(u32, 0),
+        DType::UInt64 => fg!(u64, 0),
+        DType::Float16 => read_vec::<u16>(src, s, e, threads)?
+            .into_iter()
+            .map(|b| u8::from(half::f16::from_bits(b).to_f32() > 0.0))
+            .collect(),
+        DType::Float32 => fg!(f32, 0.0),
+        DType::Float64 => fg!(f64, 0.0),
+        other => {
+            return Err(ReadError::new(format!("a mask of {}", other.name())));
+        }
+    })
+}
+
+/// A tile's mask and labels in [`tile_metadata`], handed on from one tile to the next.
+/// Fresh buffers per tile cost page faults and the kernel's zeroing of new pages, which
+/// the threads contend for: on 8 hyperthreads of 4 cores, 8 workers were slower than 4.
+#[derive(Default)]
+struct Scratch {
+    fg: Vec<u8>,
+    lab: Vec<u32>,
+}
+
+/// [`foreground`] into `fg`, in its memory for masks of one byte per element (a read
+/// writes every element of its region, so nothing of the tile before stays).
+fn foreground_into(
+    src: &dyn Source,
+    s: &[u64],
+    e: &[u64],
+    threads: usize,
+    fg: &mut Vec<u8>,
+) -> Result<(), ReadError> {
+    match src.dtype() {
+        DType::Bool | DType::UInt8 => {
+            let r = region(src.shape(), s, e)?;
+            fg.resize(r.iter().product::<u64>() as usize, 0);
+            {
+                let out = Out::new(&mut fg[..], &r, &vec![0; r.len()], src.dtype())?;
+                src.read_into(s, e, &out, threads)?;
+            }
+            for v in fg.iter_mut() {
+                *v = u8::from(*v > 0);
+            }
+        }
+        _ => *fg = foreground(src, s, e, threads)?,
+    }
+    Ok(())
+}
+
+/// One tile of tilewise-ccl's Phase A ([`tile_metadata`]).
+#[derive(Debug)]
+pub struct TileMeta {
+    /// the tile's components (local labels 1..=n)
+    pub n: u32,
+    /// the local labels on a face toward a neighbouring tile, ascending
+    pub touching: Vec<u32>,
+    /// the tile's labels on each face toward a neighbouring tile that holds foreground
+    pub slabs: Vec<Slab>,
+    /// each local label's size and bounding box, in the array's coordinates (with
+    /// `properties`)
+    pub extents: Option<fl::Extents>,
+}
+
+/// A tile's labels on its face toward one neighbouring tile.
+#[derive(Debug)]
+pub struct Slab {
+    /// the neighbour's direction: -1, 0 or 1 per axis
+    pub offset: Vec<i8>,
+    /// the face's shape: the tile's extent along every axis the offset is 0 on
+    pub shape: Vec<usize>,
+    /// bytes per label: 1, 2 or 4, the narrowest unsigned type that holds n
+    pub item: usize,
+    /// the labels in C order, little-endian
+    pub data: Vec<u8>,
+}
+
+/// The directions of the neighbouring tiles that `connectivity` joins across: every
+/// offset in {-1, 0, 1}^ndim with 1 to `connectivity` nonzero values, in C order
+/// (tilewise-ccl's `neighbor_offsets`).
+fn neighbour_offsets(ndim: usize, connectivity: usize) -> Vec<Vec<i8>> {
+    let mut out = Vec::new();
+    let mut d = vec![-1i8; ndim];
+    loop {
+        let nonzero = d.iter().filter(|v| **v != 0).count();
+        if (1..=connectivity).contains(&nonzero) {
+            out.push(d.clone());
+        }
+        let mut a = ndim;
+        loop {
+            if a == 0 {
+                return out;
+            }
+            a -= 1;
+            if d[a] < 1 {
+                d[a] += 1;
+                break;
+            }
+            d[a] = -1;
+        }
+    }
+}
+
+/// The labels of `lab` (a tile of `shape`) on its face toward `offset`: the first index
+/// along an axis the offset is -1 on, the last along one it is 1 on, all along the
+/// others (tilewise-ccl's `_boundary_slab`), as u32 in C order.
+fn face(lab: &[u32], shape: &[usize], offset: &[i8]) -> (Vec<usize>, Vec<u32>) {
+    let n = shape.len();
+    let start: Vec<usize> = (0..n)
+        .map(|a| if offset[a] > 0 { shape[a] - 1 } else { 0 })
+        .collect();
+    let ext: Vec<usize> = (0..n)
+        .map(|a| if offset[a] == 0 { shape[a] } else { 1 })
+        .collect();
+    let mut strides = vec![1usize; n];
+    for a in (0..n - 1).rev() {
+        strides[a] = strides[a + 1] * shape[a + 1];
+    }
+    let inner = ext[n - 1];
+    let total: usize = ext.iter().product();
+    let mut out = Vec::with_capacity(total);
+    let mut at = vec![0usize; n - 1];
+    if total > 0 {
+        loop {
+            let base: usize = (0..n)
+                .map(|a| (start[a] + if a < n - 1 { at[a] } else { 0 }) * strides[a])
+                .sum();
+            out.extend_from_slice(&lab[base..base + inner]);
+            let mut a = n - 1;
+            loop {
+                if a == 0 {
+                    let shape = (0..n)
+                        .filter(|&a| offset[a] == 0)
+                        .map(|a| shape[a])
+                        .collect();
+                    return (shape, out);
+                }
+                a -= 1;
+                at[a] += 1;
+                if at[a] < ext[a] {
+                    break;
+                }
+                at[a] = 0;
+            }
+        }
+    }
+    (
+        (0..n)
+            .filter(|&a| offset[a] == 0)
+            .map(|a| shape[a])
+            .collect(),
+        out,
+    )
+}
+
+/// tilewise-ccl's Phase A (Workplan WP17, task CC3): `src` (foreground where `v > 0`) cut
+/// into tiles of `tile` (the last ones clipped at the array's end), every tile labeled on
+/// its own as scipy.ndimage.label labels it with `connectivity` (the labels
+/// [`TileLabels`] reads again in Phase B), its faces toward the neighbouring tiles cut
+/// out, and with `properties` each local label's size and bounding box. Tiles run in
+/// parallel on `threads`, as many at once as there are threads (each holds its mask,
+/// its labels and the read's buffers, as [`TileLabels`] does per tile). The tiles in C
+/// order of the tile grid.
+pub fn tile_metadata(
+    src: &dyn Source,
+    tile: &[u64],
+    connectivity: usize,
+    properties: bool,
+    threads: usize,
+) -> Result<Vec<TileMeta>, ReadError> {
+    let shape = src.shape().to_vec();
+    let n = shape.len();
+    if n == 0 || tile.len() != n || tile.contains(&0) {
+        return Err(ReadError::new(format!(
+            "tiles of {tile:?} for an array of shape {shape:?}"
+        )));
+    }
+    if src.dtype().is_complex() {
+        return Err(ReadError::new(format!(
+            "a mask of {} (complex numbers have no foreground)",
+            src.dtype().name()
+        )));
+    }
+    // generate_binary_structure raises a connectivity below 1 to 1
+    let connectivity = connectivity.max(1);
+    let grid: Vec<u64> = shape
+        .iter()
+        .zip(tile)
+        .map(|(s, t)| s.div_ceil(*t))
+        .collect();
+    let count = grid.iter().product::<u64>() as usize;
+    let offsets = neighbour_offsets(n, connectivity);
+    let results: Vec<std::sync::Mutex<Option<TileMeta>>> =
+        (0..count).map(|_| std::sync::Mutex::new(None)).collect();
+    // the buffers of the tiles open at once, each handed on to the next tile (at most
+    // as many as tiles run at once; dropped when the call returns)
+    let spare: std::sync::Mutex<Vec<Scratch>> = std::sync::Mutex::new(Vec::new());
+    pieces(count, threads, |k, each| {
+        // tile k's grid index, start and stop
+        let mut t = vec![0u64; n];
+        let mut rest = k as u64;
+        for a in (0..n).rev() {
+            t[a] = rest % grid[a];
+            rest /= grid[a];
+        }
+        let s: Vec<u64> = (0..n).map(|a| t[a] * tile[a]).collect();
+        let e: Vec<u64> = (0..n).map(|a| (s[a] + tile[a]).min(shape[a])).collect();
+        let cshape: Vec<usize> = (0..n).map(|a| (e[a] - s[a]) as usize).collect();
+        let mut sc = spare.lock().unwrap().pop().unwrap_or_default();
+        foreground_into(src, &s, &e, each, &mut sc.fg)?;
+        sc.lab.resize(sc.fg.len(), 0);
+        let count = fl::label_into(&sc.fg, &cshape, connectivity, &mut sc.lab)
+            .map_err(ReadError::filter)?;
+        let lab = &sc.lab[..];
+        let item = if count <= u8::MAX as u32 {
+            1
+        } else if count <= u16::MAX as u32 {
+            2
+        } else {
+            4
+        };
+        let mut touch = vec![false; count as usize + 1];
+        let mut slabs = Vec::new();
+        if count > 0 {
+            for off in &offsets {
+                let inside = (0..n).all(|a| {
+                    let v = t[a] as i64 + off[a] as i64;
+                    v >= 0 && v < grid[a] as i64
+                });
+                if !inside {
+                    continue;
+                }
+                let (fshape, vals) = face(lab, &cshape, off);
+                if !vals.iter().any(|&v| v != 0) {
+                    continue;
+                }
+                let mut data = Vec::with_capacity(vals.len() * item);
+                for &v in &vals {
+                    touch[v as usize] = true;
+                    data.extend_from_slice(&v.to_le_bytes()[..item]);
+                }
+                slabs.push(Slab {
+                    offset: off.clone(),
+                    shape: fshape,
+                    item,
+                    data,
+                });
+            }
+            touch[0] = false;
+        }
+        let touching = (1..=count).filter(|&l| touch[l as usize]).collect();
+        let extents = if properties {
+            let mut x = fl::label_extents(lab, &cshape, count).map_err(ReadError::filter)?;
+            for l in 1..=count as usize {
+                if x.areas[l] > 0 {
+                    for (a, &origin) in s.iter().enumerate() {
+                        x.lo[l * n + a] += origin;
+                        x.hi[l * n + a] += origin;
+                    }
+                }
+            }
+            Some(x)
+        } else {
+            None
+        };
+        spare.lock().unwrap().push(sc);
+        *results[k].lock().unwrap() = Some(TileMeta {
+            n: count,
+            touching,
+            slabs,
+            extents,
+        });
+        Ok(())
+    })?;
+    Ok(results
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().expect("every tile ran"))
+        .collect())
 }
 
 impl Source for TileLabels {
@@ -352,6 +622,50 @@ mod tests {
             let want = [7, 7, 0, 7, 7, 7];
             assert_eq!(got, want[s as usize..e as usize]);
         }
+    }
+
+    #[test]
+    fn phase_a_labels_tiles_and_cuts_their_faces() {
+        // 3 x 4 in tiles of 3 x 2:   1 1 | 0 1
+        //                            0 0 | 0 1
+        //                            1 0 | 1 1
+        let src: SourceRef = Arc::new(Mem {
+            shape: vec![3, 4],
+            data: vec![1, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 1],
+        });
+        let m = tile_metadata(src.as_ref(), &[3, 2], 1, true, 2).unwrap();
+        assert_eq!(m.len(), 2);
+        // tile 0: two components, the first on the face toward tile 1
+        assert_eq!((m[0].n, m[0].touching.clone()), (2, vec![1]));
+        assert_eq!(m[0].slabs.len(), 1);
+        assert_eq!(m[0].slabs[0].offset, vec![0, 1]);
+        assert_eq!(
+            (m[0].slabs[0].shape.clone(), m[0].slabs[0].item),
+            (vec![3], 1)
+        );
+        assert_eq!(m[0].slabs[0].data, vec![1, 0, 0]);
+        let x = m[0].extents.as_ref().unwrap();
+        assert_eq!(x.areas, vec![3, 2, 1]);
+        assert_eq!(
+            (x.lo.clone(), x.hi.clone()),
+            (vec![0, 0, 0, 0, 2, 0], vec![0, 0, 1, 2, 3, 1])
+        );
+        // tile 1: one component, its first column toward tile 0; boxes in the array's
+        // coordinates
+        assert_eq!((m[1].n, m[1].touching.clone()), (1, vec![1]));
+        assert_eq!(m[1].slabs[0].offset, vec![0, -1]);
+        assert_eq!(m[1].slabs[0].data, vec![0, 0, 1]);
+        let x = m[1].extents.as_ref().unwrap();
+        assert_eq!(
+            (x.areas.clone(), x.lo.clone(), x.hi.clone()),
+            (vec![2, 4], vec![0, 0, 0, 2], vec![0, 0, 3, 4])
+        );
+        // connectivity 2 also joins across the corners: still one neighbour here
+        let m = tile_metadata(src.as_ref(), &[3, 2], 2, false, 1).unwrap();
+        assert_eq!((m[0].n, m[1].n), (2, 1));
+        assert!(m[0].extents.is_none());
+        assert!(tile_metadata(src.as_ref(), &[3], 1, false, 1).is_err());
+        assert!(tile_metadata(src.as_ref(), &[3, 0], 1, false, 1).is_err());
     }
 
     #[test]

@@ -13,7 +13,7 @@ use pyo3::buffer::PyBuffer;
 use pyo3::create_exception;
 use pyo3::exceptions::{PyIndexError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyEllipsis, PySlice, PyTuple};
+use pyo3::types::{PyBytes, PyEllipsis, PyList, PySlice, PyTuple};
 
 create_exception!(dyna_zarr_core, ReadError, PyValueError);
 // The engine cannot give dyna's Python-path values for this read (they depend on where
@@ -807,6 +807,62 @@ impl Array {
             ar::TileLabels::new(self.src.clone(), &tile, connectivity, tables, offsets, t)
                 .map_err(err)?,
         ))
+    }
+
+    /// tilewise-ccl's Phase A over this mask (Workplan WP17, task CC3), eager: the mask
+    /// cut into tiles of `tile`, each tile's foreground (`v > 0`) labeled as
+    /// scipy.ndimage.label does with `generate_binary_structure(ndim, connectivity)` (the
+    /// local labels `label_tiles` reads again), on `threads` threads without the GIL. Per
+    /// tile, in C order of the grid: `(n, touching, slabs, extents)` with `n` the tile's
+    /// components, `touching` the bytes of the uint32 local labels on a face toward a
+    /// neighbouring tile (ascending), `slabs` a list of `(offset, shape, itemsize, bytes)`
+    /// for each face toward a neighbouring tile that holds foreground (the labels in the
+    /// narrowest unsigned type that holds n, little-endian), and with `properties`
+    /// `extents` = `(areas, lo, hi)`: the bytes of uint64 arrays of n + 1 sizes and of
+    /// (n + 1) x ndim bounding-box starts and stops (half-open, in the array's
+    /// coordinates; zero for the background), else None.
+    #[pyo3(signature = (tile, connectivity, properties = false, threads = 1))]
+    fn tile_metadata<'py>(
+        &self,
+        py: Python<'py>,
+        tile: Vec<u64>,
+        connectivity: usize,
+        properties: bool,
+        threads: usize,
+    ) -> PyResult<Bound<'py, PyList>> {
+        if threads < 1 {
+            return Err(PyValueError::new_err("threads must be >= 1"));
+        }
+        let src = self.src.clone();
+        let metas = py
+            .detach(move || {
+                ar::tile_metadata(src.as_ref(), &tile, connectivity, properties, threads)
+            })
+            .map_err(err)?;
+        let u64s = |v: &[u64]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let out = PyList::empty(py);
+        for m in metas {
+            let touching: Vec<u8> = m.touching.iter().flat_map(|x| x.to_le_bytes()).collect();
+            let slabs = PyList::empty(py);
+            for sl in &m.slabs {
+                let offset: Vec<i64> = sl.offset.iter().map(|&v| v as i64).collect();
+                slabs.append((
+                    PyTuple::new(py, offset)?,
+                    sl.shape.clone(),
+                    sl.item,
+                    PyBytes::new(py, &sl.data),
+                ))?;
+            }
+            let extents = m.extents.as_ref().map(|x| {
+                (
+                    PyBytes::new(py, &u64s(&x.areas)),
+                    PyBytes::new(py, &u64s(&x.lo)),
+                    PyBytes::new(py, &u64s(&x.hi)),
+                )
+            });
+            out.append((m.n, PyBytes::new(py, &touching), slabs, extents))?;
+        }
+        Ok(out)
     }
 
     /// The array resampled onto a grid of `shape`: output index o takes the value at
