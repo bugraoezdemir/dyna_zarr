@@ -36,7 +36,7 @@ pub use cast::converter;
 pub use downsample::{stride, Boundary, Gaussian, Mean};
 pub use dtype::DType;
 pub use filter::{Combine, FilterLine, FilterMode, Pass, Separable};
-pub use labels::TileLabels;
+pub use labels::{tile_metadata, Slab, TileLabels, TileMeta};
 pub use out::Out;
 pub use pointwise::{apply as pointwise_apply, Op, Operand, Pointwise};
 pub use resample::{EdgeMode, Resample, DEFAULT_MAX_READ};

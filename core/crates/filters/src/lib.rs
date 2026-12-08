@@ -15,6 +15,7 @@
 //! same region of the whole filtered array.
 
 mod correlate;
+mod extents;
 mod gaussian;
 mod label;
 mod ndcorrelate;
@@ -24,6 +25,7 @@ mod running;
 mod window;
 
 pub use correlate::{correlate1d, correlate1d_on, correlate1d_stepped, pass_bytes, Span};
+pub use extents::{label_extents, Extents};
 pub use gaussian::{gaussian_filter, gaussian_weights, numpy_sum, radius};
 pub use label::{label, label_bytes, label_into};
 pub use ndcorrelate::{correlate_on, Correlate};

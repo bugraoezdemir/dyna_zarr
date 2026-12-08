@@ -118,7 +118,8 @@ def test_neighborhood(kind):
     nd = f.ndim
     for name in neighborhood.__all__:
         fn = getattr(neighborhood, name)
-        if not inspect.isfunction(fn) or name == "map_overlap":
+        # tile_metadata gives per-tile metadata (a list of dicts), not an array
+        if not inspect.isfunction(fn) or name in ("map_overlap", "tile_metadata"):
             continue
         params = inspect.signature(fn).parameters
         if "weights" in params:
