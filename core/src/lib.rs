@@ -89,6 +89,8 @@ fn dyna_zarr_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("UsePythonPath", m.py().get_type::<arrays::UsePythonPath>())?;
     m.add_function(wrap_pyfunction!(arrays::concatenate, m)?)?;
     m.add_function(wrap_pyfunction!(arrays::stack, m)?)?;
+    // tilewise-ccl's reconciliation (WP17 CC4)
+    m.add_function(wrap_pyfunction!(arrays::tile_tables, m)?)?;
     // pointwise operations (DR7 step 7)
     m.add_function(wrap_pyfunction!(arrays::pointwise, m)?)?;
     m.add_function(wrap_pyfunction!(arrays::pointwise_apply, m)?)?;

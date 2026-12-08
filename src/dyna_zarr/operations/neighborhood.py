@@ -636,8 +636,154 @@ def tile_metadata(mask, tile_shape, connectivity=1, properties=False, max_thread
         out.append(meta)
     return out
 
+def _tile_tables_python(tiles, grid, connectivity):
+    """tile_tables on dyna's Python path: NumPy per tile pair, a union-find over pieces."""
+    import itertools
+    ndim = len(grid)
+    at = {tuple(int(i) for i in t["tile_idx"]): k for k, t in enumerate(tiles)}
+    if len(at) != len(tiles):
+        raise ValueError("tile_tables: a tile given twice")
+    touching = [np.asarray(t["touching_ids"], dtype=np.int64).reshape(-1) for t in tiles]
+    piece_at = np.concatenate([[0], np.cumsum([len(t) for t in touching])]).astype(np.int64)
+    parent = list(range(int(piece_at[-1])))
+
+    def find(x):
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    directions = [d for d in _tile_neighbours(ndim, connectivity)
+                  if next(v for v in d if v != 0) > 0]
+    n_edges = 0
+    for k, t in enumerate(tiles):
+        idx = tuple(int(i) for i in t["tile_idx"])
+        for d in directions:
+            k2 = at.get(tuple(i + o for i, o in zip(idx, d)))
+            if k2 is None:
+                continue
+            fa = t["boundaries"].get(d)
+            fb = tiles[k2]["boundaries"].get(tuple(-v for v in d))
+            if fa is None or fb is None:
+                continue
+            fa = np.atleast_1d(np.asarray(fa, dtype=np.int64))
+            fb = np.atleast_1d(np.asarray(fb, dtype=np.int64))
+            n_delta = sum(1 for v in d if v != 0)
+            pairs = []
+            for o in itertools.product((-1, 0, 1), repeat=ndim - n_delta):
+                if sum(1 for v in o if v != 0) > connectivity - n_delta:
+                    continue
+                sa = tuple(slice(1, None) if v < 0 else slice(0, -1) if v > 0 else slice(None)
+                           for v in o)
+                sb = tuple(slice(0, -1) if v < 0 else slice(1, None) if v > 0 else slice(None)
+                           for v in o)
+                a, b = fa[sa] if o else fa, fb[sb] if o else fb
+                both = (a != 0) & (b != 0)
+                pairs.append(np.stack([a[both], b[both]], axis=-1))
+            pairs = np.unique(np.concatenate(pairs), axis=0)
+            n_edges += len(pairs)
+            for x, y in pairs.tolist():
+                ja = int(np.searchsorted(touching[k], x))
+                jb = int(np.searchsorted(touching[k2], y))
+                if (ja >= len(touching[k]) or touching[k][ja] != x
+                        or jb >= len(touching[k2]) or touching[k2][jb] != y):
+                    raise ValueError("tile_tables: a label on a face but not among the "
+                                     "tile's touching labels")
+                ra, rb = find(int(piece_at[k]) + ja), find(int(piece_at[k2]) + jb)
+                if ra != rb:
+                    parent[max(ra, rb)] = min(ra, rb)
+
+    group_of, dense, spans, last = [], {}, [], []
+    for k in range(len(tiles)):
+        for i in range(int(piece_at[k]), int(piece_at[k + 1])):
+            r = find(i)
+            if r not in dense:
+                dense[r] = len(dense) + 1
+                spans.append(0)
+                last.append(-1)
+            g = dense[r]
+            group_of.append(g)
+            if last[g - 1] != k:
+                last[g - 1] = k
+                spans[g - 1] += 1
+    n_groups = len(dense)
+    n_interior = sum(int(t["n_local"]) - len(touching[k]) for k, t in enumerate(tiles))
+    n_final = n_groups + n_interior
+    dtype = np.dtype(np.int32 if n_final <= np.iinfo(np.int32).max else np.int64)
+    group_of = np.asarray(group_of, dtype=dtype)
+    tables, next_interior = {}, n_groups + 1
+    for k, t in enumerate(tiles):
+        n = int(t["n_local"])
+        table = np.zeros(n + 1, dtype=dtype)
+        table[touching[k]] = group_of[piece_at[k]:piece_at[k + 1]]
+        interior = np.ones(n + 1, dtype=bool)
+        interior[0] = False
+        interior[touching[k]] = False
+        m = int(np.count_nonzero(interior))
+        table[interior] = np.arange(next_interior, next_interior + m, dtype=dtype)
+        next_interior += m
+        tables[tuple(int(i) for i in t["tile_idx"])] = table
+    info = {"dtype": dtype.name, "n_groups": n_groups, "n_edges": n_edges,
+            "n_interior": n_interior, "n_pieces": int(piece_at[-1]), "n_final": n_final,
+            "groups_single": sum(1 for s in spans if s == 1),
+            "groups_crossing": sum(1 for s in spans if s >= 2),
+            "groups_crossing_gt3": sum(1 for s in spans if s > 3),
+            "max_span": max(spans, default=0)}
+    return tables, info
+
+
+def tile_tables(tiles, grid_shape, connectivity=1, max_threads=None):
+    """tilewise-ccl's reconciliation: every tile's table from :func:`tile_metadata`.
+
+    ``tiles``: the dicts :func:`tile_metadata` gives (``tile_idx``, ``n_local``,
+    ``touching_ids``, ``boundaries``; any order, each tile once) for a grid of
+    ``grid_shape`` tiles labeled with ``connectivity``. Two tiles' labels that touch
+    across their shared face (or edge or corner, as ``connectivity`` allows) belong to one
+    object. Returns ``(tables, info)``:
+
+    - ``tables``: tile index -> its table, ``n_local + 1`` ids with the background's 0
+      first, for :func:`label_tiles`. Objects that touch a neighbouring tile's face are
+      numbered from 1 where one of their labels first appears (tiles in the order given,
+      each tile's touching labels ascending); then each tile's other labels in turn,
+      ascending. int32 when every id fits, else int64.
+    - ``info``: ``dtype``; ``n_groups`` (objects on a face toward a neighbouring tile),
+      ``n_edges`` (distinct pairs of touching labels), ``n_interior`` (labels on no such
+      face), ``n_pieces`` (labels on such a face), ``n_final`` (objects);
+      ``groups_single`` / ``groups_crossing`` / ``groups_crossing_gt3``: objects of the
+      first kind in 1 tile / in 2 or more / in more than 3; ``max_span``: the most tiles
+      one of them spans.
+
+    dyna's native engine computes it without the GIL (Workplan WP17, task CC4) when it
+    is installed. ``max_threads``: tile pairs compared at once (default 1)."""
+    grid = tuple(int(g) for g in grid_shape)
+    if not 1 <= int(connectivity) <= len(grid):
+        raise ValueError(f"tile_tables: connectivity {connectivity} for {len(grid)} "
+                         f"dimensions: 1 to {len(grid)}")
+    threads = max(1, int(max_threads or 1))
+    from .. import _engine
+    eng = _engine.engine()
+    if eng is None or not hasattr(eng, "tile_tables"):
+        return _tile_tables_python(list(tiles), grid, int(connectivity))
+    tiles = list(tiles)
+    # each face flat, its shape apart (a corner's face is 0-d, which the buffer protocol
+    # does not hand over)
+    raw = [(list(t["tile_idx"]), int(t["n_local"]),
+            np.ascontiguousarray(t["touching_ids"]).reshape(-1),
+            [(off, np.shape(face), np.ascontiguousarray(face).reshape(-1))
+             for off, face in t["boundaries"].items()])
+           for t in tiles]
+    try:
+        values, offsets, info = eng.tile_tables(raw, list(grid), int(connectivity), threads)
+    except eng.ReadError as e:
+        raise ValueError(f"tile_tables: {e}") from None
+    flat = np.frombuffer(values, dtype=info["dtype"])
+    tables = {tuple(int(i) for i in t["tile_idx"]):
+              flat[o:o + int(t["n_local"]) + 1] for t, o in zip(tiles, offsets)}
+    return tables, info
+
+
 __all__ = [
-    "MapOverlapTransform", "map_overlap", "label_tiles", "tile_metadata",
+    "MapOverlapTransform", "map_overlap", "label_tiles", "tile_metadata", "tile_tables",
     "gaussian_filter", "uniform_filter", "median_filter", "rank_filter", "percentile_filter",
     "minimum_filter", "maximum_filter", "grey_erosion", "grey_dilation",
     "convolve", "correlate",

@@ -323,7 +323,7 @@ pub struct Slab {
 /// The directions of the neighbouring tiles that `connectivity` joins across: every
 /// offset in {-1, 0, 1}^ndim with 1 to `connectivity` nonzero values, in C order
 /// (tilewise-ccl's `neighbor_offsets`).
-fn neighbour_offsets(ndim: usize, connectivity: usize) -> Vec<Vec<i8>> {
+pub(crate) fn neighbour_offsets(ndim: usize, connectivity: usize) -> Vec<Vec<i8>> {
     let mut out = Vec::new();
     let mut d = vec![-1i8; ndim];
     loop {

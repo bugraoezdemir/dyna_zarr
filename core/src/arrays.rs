@@ -984,3 +984,155 @@ pub fn pointwise_apply<'py>(
     let out = ar::pointwise_apply(op, t, &ops, n).map_err(err)?;
     Ok(PyBytes::new(py, &out))
 }
+
+/// An integer array's memory, kept exported while held: its address, length in bytes,
+/// item size and signedness. C-contiguous only (and not 0-d: pyo3 refuses those).
+struct IntBuf {
+    _buf: pyo3::buffer::PyUntypedBuffer,
+    addr: usize,
+    len: usize,
+    item: usize,
+    signed: bool,
+}
+
+impl IntBuf {
+    fn of(a: &Bound<'_, PyAny>, what: &str) -> PyResult<Self> {
+        let buf = pyo3::buffer::PyUntypedBuffer::get(a)?;
+        if !buf.is_c_contiguous() {
+            return Err(ReadError::new_err(format!("{what}: not C-contiguous")));
+        }
+        let code = buf.format().to_bytes().last().copied().unwrap_or(b'B');
+        let signed = match code {
+            b'b' | b'h' | b'i' | b'l' | b'q' | b'n' => true,
+            b'B' | b'H' | b'I' | b'L' | b'Q' | b'N' => false,
+            _ => {
+                return Err(ReadError::new_err(format!(
+                    "{what}: integers, not the buffer format {:?}",
+                    buf.format()
+                )))
+            }
+        };
+        Ok(Self {
+            addr: buf.buf_ptr() as usize,
+            len: buf.len_bytes(),
+            item: buf.item_size(),
+            signed,
+            _buf: buf,
+        })
+    }
+
+    /// SAFETY: the buffer stays exported (held by `self`) while the result is used, and
+    /// nothing writes to it meanwhile
+    unsafe fn ints(&self) -> ar::Ints<'static> {
+        ar::Ints {
+            bytes: if self.len == 0 {
+                &[]
+            } else {
+                unsafe { std::slice::from_raw_parts(self.addr as *const u8, self.len) }
+            },
+            item: self.item,
+            signed: self.signed,
+        }
+    }
+}
+
+/// tilewise-ccl's reconciliation (Workplan WP17, task CC4): every tile's table from the
+/// tiles' Phase A metadata, `tiles` a list of `(index, n, touching, faces)` with `index`
+/// the tile's grid index, `n` its components, `touching` an integer array of its local
+/// labels on a face toward a neighbouring tile (ascending) and `faces` a list of
+/// `(offset, shape, labels)`: the direction of a neighbouring tile (-1 / 0 / 1 per axis),
+/// the shape of the tile's face toward it (its extent along every axis the direction is
+/// 0 on) and the tile's labels on that face, a flat integer array in C order. For a
+/// grid of `grid` tiles and `connectivity` 1 to ndim, on `threads` threads without the
+/// GIL. Returns `(tables, offsets, stats)`: the bytes of every tile's table one after
+/// another (int32 when every id fits, else int64, as `dtype` in stats), tile k's at
+/// element `offsets[k]` with n_k + 1 ids, and a dict of counts.
+#[pyfunction]
+#[pyo3(signature = (tiles, grid, connectivity, threads = 1))]
+pub fn tile_tables<'py>(
+    py: Python<'py>,
+    tiles: &Bound<'py, PyList>,
+    grid: Vec<u64>,
+    connectivity: usize,
+    threads: usize,
+) -> PyResult<(
+    Bound<'py, pyo3::types::PyByteArray>,
+    Vec<usize>,
+    Bound<'py, pyo3::types::PyDict>,
+)> {
+    if threads < 1 {
+        return Err(PyValueError::new_err("threads must be >= 1"));
+    }
+    struct Tile {
+        index: Vec<u64>,
+        n: u64,
+        touching: IntBuf,
+        faces: Vec<(Vec<i8>, Vec<usize>, IntBuf)>,
+    }
+    let mut held = Vec::with_capacity(tiles.len());
+    for t in tiles.iter() {
+        let (index, n, touching, faces): (Vec<u64>, u64, Bound<'_, PyAny>, Bound<'_, PyList>) =
+            t.extract()?;
+        let touching = IntBuf::of(&touching, "touching labels")?;
+        let mut fs = Vec::with_capacity(faces.len());
+        for f in faces.iter() {
+            let (offset, shape, labels): (Vec<i8>, Vec<usize>, Bound<'_, PyAny>) = f.extract()?;
+            fs.push((offset, shape, IntBuf::of(&labels, "a face's labels")?));
+        }
+        held.push(Tile {
+            index,
+            n,
+            touching,
+            faces: fs,
+        });
+    }
+    let tables = py
+        .detach(|| {
+            // SAFETY: every buffer stays exported (held in `held`) for this call
+            let input: Vec<ar::TileIn<'_>> = held
+                .iter()
+                .map(|t| ar::TileIn {
+                    index: t.index.clone(),
+                    n: t.n,
+                    touching: unsafe { t.touching.ints() },
+                    faces: t
+                        .faces
+                        .iter()
+                        .map(|(offset, shape, b)| ar::FaceIn {
+                            offset: offset.clone(),
+                            shape: shape.clone(),
+                            labels: unsafe { b.ints() },
+                        })
+                        .collect(),
+                })
+                .collect();
+            ar::reconcile(&input, &grid, connectivity, threads)
+        })
+        .map_err(err)?;
+    let wide = tables.n_final() > i32::MAX as u64;
+    let bytes: Vec<u8> = if wide {
+        tables.values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+    } else {
+        tables
+            .values
+            .iter()
+            .flat_map(|&v| (v as i32).to_ne_bytes())
+            .collect()
+    };
+    let stats = pyo3::types::PyDict::new(py);
+    stats.set_item("dtype", if wide { "int64" } else { "int32" })?;
+    stats.set_item("n_groups", tables.n_groups)?;
+    stats.set_item("n_edges", tables.n_edges)?;
+    stats.set_item("n_interior", tables.n_interior)?;
+    stats.set_item("n_pieces", tables.n_pieces)?;
+    stats.set_item("n_final", tables.n_final())?;
+    stats.set_item("groups_single", tables.groups_single)?;
+    stats.set_item("groups_crossing", tables.groups_crossing)?;
+    stats.set_item("groups_crossing_gt3", tables.groups_crossing_gt3)?;
+    stats.set_item("max_span", tables.max_span)?;
+    Ok((
+        pyo3::types::PyByteArray::new(py, &bytes),
+        tables.offsets,
+        stats,
+    ))
+}
