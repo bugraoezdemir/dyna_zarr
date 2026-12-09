@@ -69,6 +69,80 @@ impl<'a> Out<'a> {
         Self { at, ..self.clone() }
     }
 
+    /// The whole destination's shape, in elements.
+    pub fn shape(&self) -> &[u64] {
+        &self.shape
+    }
+
+    /// The corner where the region read lands.
+    pub fn at(&self) -> &[u64] {
+        &self.at
+    }
+
+    /// Write `bytes`, a C-ordered block of `region` elements of this destination's
+    /// element type (native byte order), at the destination's corner. This is how a
+    /// [`Source`](crate::Source) outside this crate puts the elements it produced (a file
+    /// reader's decoded pixels) into the destination of a read: views above it may have
+    /// handed it a destination that is transposed, sliced or a part of a larger one, and
+    /// the copy follows that layout.
+    ///
+    /// Errors when the region does not fit at the corner, or when `bytes` is not exactly
+    /// `region` elements of the destination's type.
+    ///
+    /// # Safety
+    /// No other thread writes an overlapping part of the same buffer at the same time. A
+    /// [`Source::read_into`](crate::Source::read_into) call owns the region it was given,
+    /// so writing that region (or its parts from several threads, each part by one
+    /// thread) is safe.
+    pub unsafe fn write(&self, region: &[u64], bytes: &[u8]) -> Result<(), ReadError> {
+        self.check(region, self.dtype)?;
+        let item = self.dtype.size();
+        let want = region.iter().product::<u64>() as usize * item;
+        if bytes.len() != want {
+            return Err(ReadError::new(format!(
+                "{} bytes for a region of {region:?} {} ({want} bytes)",
+                bytes.len(),
+                self.dtype.name()
+            )));
+        }
+        let n = region.len();
+        if n == 0 {
+            // a 0-d destination: one element
+            // SAFETY: the caller guarantees no concurrent write overlaps it
+            unsafe { self.buf.index_mut(0..item) }.copy_from_slice(bytes);
+            return Ok(());
+        }
+        let mut strides = vec![item; n];
+        for i in (0..n - 1).rev() {
+            strides[i] = strides[i + 1] * region[i + 1] as usize;
+        }
+        self.copy_from(region, bytes, &strides, item, None);
+        Ok(())
+    }
+
+    /// The bytes of a region of `region` elements at the destination's corner when they
+    /// are one C-ordered block of the destination, so a source can decode straight into
+    /// them without a copy. `None` when they are not (the destination of a transposed or
+    /// sliced view, or a region narrower than the destination's rows): then decode into a
+    /// buffer of your own and [`Out::write`] it.
+    ///
+    /// Errors when the region does not fit at the corner.
+    ///
+    /// # Safety
+    /// As for [`Out::write`]: no other thread reads or writes an overlapping part of the
+    /// buffer while the returned slice lives.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn contiguous_mut(&self, region: &[u64]) -> Result<Option<&mut [u8]>, ReadError> {
+        self.check(region, self.dtype)?;
+        if region.is_empty() {
+            // a 0-d destination: its one element
+            // SAFETY: the caller guarantees no concurrent access overlaps it
+            return Ok(Some(unsafe { self.buf.index_mut(0..self.dtype.size()) }));
+        }
+        // SAFETY: the region fits (checked above); the caller guarantees exclusive access
+        Ok(unsafe { self.block_mut(region) })
+    }
+
     /// Check that a region of `region` elements per axis fits at `at`.
     pub(crate) fn check(&self, region: &[u64], dtype: DType) -> Result<(), ReadError> {
         if dtype != self.dtype {
