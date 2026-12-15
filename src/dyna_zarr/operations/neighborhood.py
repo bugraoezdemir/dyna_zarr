@@ -21,7 +21,8 @@ import numpy as np
 from typing import Optional, Union, Tuple, Dict
 
 from ._base import Transform, _is_int_index
-from ._backend import array_namespace, ndimage_namespace, resolve_device, to_device
+from ._backend import (array_namespace, ndimage_namespace, require_scipy, resolve_device,
+                       to_device)
 
 
 # boundary name (scipy.ndimage convention) -> (numpy.pad mode, extra pad kwargs) for the
@@ -288,7 +289,9 @@ def map_overlap(array, func, depth, boundary="reflect", dtype=None, name=None, d
 
 def _named(array, func, depth, boundary, name, device, kernel):
     """map_overlap for one of the named filters below, recording which it is (``kernel``)
-    so the native engine can read it."""
+    so the native engine can read it. Without scipy (the [filters] extra) it raises
+    here, when the filter is asked for, not later inside a read."""
+    require_scipy(name)
     return array._with_transform(
         MapOverlapTransform(array, func, depth, boundary=boundary, name=name,
                             device=device, kernel=kernel))
@@ -463,7 +466,7 @@ def _label_tiles_block(block, location, tables, tile, struct, dtype):
     """Phase B on one read: every tile it holds (whole, by ``align=tile``) labeled on its
     own with scipy.ndimage.label and mapped through its table."""
     import itertools
-    from scipy import ndimage as ndi
+    ndi = require_scipy("label_tiles")
     ndim = len(tile)
     starts = [lo for lo, _ in location]
     stops = [hi for _, hi in location]
@@ -501,7 +504,7 @@ def label_tiles(mask, tables, tile_shape, connectivity=1, dtype=np.int32):
         raise ValueError(f"label_tiles: tiles of {tile_shape} for an array of shape "
                          f"{tuple(mask.shape)}")
     from functools import partial
-    from scipy import ndimage as ndi
+    ndi = require_scipy("label_tiles")
     dtype = np.dtype(dtype)
     if dtype not in (np.dtype(np.int32), np.dtype(np.int64)):
         raise ValueError(f"label_tiles: labels as {dtype}; use int32 or int64")
@@ -535,7 +538,7 @@ def _tile_metadata_python(mask, tile, connectivity, properties, max_threads):
     """tile_metadata on dyna's Python path: scipy per tile, tiles on a thread pool."""
     import itertools
     from concurrent.futures import ThreadPoolExecutor
-    from scipy import ndimage as ndi
+    ndi = require_scipy("tile_metadata (without the native engine)")
     ndim = mask.ndim
     shape = tuple(int(s) for s in mask.shape)
     grid = tuple(-(-s // t) for s, t in zip(shape, tile))

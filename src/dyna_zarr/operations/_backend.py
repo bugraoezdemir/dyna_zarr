@@ -74,13 +74,31 @@ def array_namespace(*arrays):
     return np
 
 
+#: the extra that brings scipy (the filters and labelling below need it)
+SCIPY_EXTRA = 'pip install "dyna-zarr[filters]"'
+
+
+def require_scipy(what):
+    """``scipy.ndimage``, or an ImportError that names the extra bringing it.
+
+    scipy is not a dependency of dyna-zarr itself: only the neighbourhood filters and
+    the tile labelling (label_tiles, tile_metadata without the native engine) use it.
+    ``what`` names the operation in the message."""
+    try:
+        import scipy.ndimage as ndi
+    except ImportError as exc:
+        raise ImportError(
+            f"dyna-zarr's {what} needs scipy, which is not installed: it is an optional "
+            f"extra of dyna-zarr. Install it with: {SCIPY_EXTRA}") from exc
+    return ndi
+
+
 def ndimage_namespace(x):
     """Return ``scipy.ndimage`` or ``cupyx.scipy.ndimage`` to match ``x``'s device."""
     if _is_cupy(x):
         import cupyx.scipy.ndimage as cndi
         return cndi
-    import scipy.ndimage as ndi
-    return ndi
+    return require_scipy("filters")
 
 
 def asnumpy(x):
