@@ -17,7 +17,7 @@ where = ["src"]
 
 [project]
 name = "dyna-zarr"
-version = "0.2.1"
+version = "0.2.2"
 description = "A lightweight library for lazy operations on Zarr arrays without task graph overhead"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -57,7 +57,7 @@ classifiers = [
 #     its [zarr] extra, which is not installed here). Older tifffile is not a zarr-3 store
 #     at all; newer tifffile on older zarr fails to instantiate.
 #   numpy>=1.26 - required by zarr 3.1.5.
-#   scipy>=1.10 - the first scipy installable alongside numpy>=1.26.
+#   (scipy is no dependency: the [filters] extra below.)
 #   tensorstore>=0.1.86 - every earlier release can leave a write or an open waiting
 #     forever (TensorStore's thread pool loses a wakeup: a task is queued while every
 #     worker sleeps; fixed in 0.1.86 by its commit ed517180, the pool dates from 0.1.51).
@@ -83,7 +83,6 @@ dependencies = [
     "zarr>=3.1.5",
     "zarr-zip>=0.1.0",
     "numpy>=1.26",
-    "scipy>=1.10",
     "tensorstore>=0.1.86",
     "tifffile>=2025.5.21",
     "dyna-zarr-core>=0.0.3,<0.1",
@@ -108,6 +107,14 @@ dev = [
     # tests for that skip without it, so without this line CI never ran them.
     "dask",
 ]
+# The neighbourhood filters (gaussian_filter, median_filter, ..., convolve) and the tile
+# labelling (label_tiles; tile_metadata without the native engine) run on scipy.ndimage
+# and need it; nothing else in dyna-zarr does, so it is an extra (until 0.2.1 it was a
+# dependency). Without it those operations raise an ImportError that names
+# this extra, when they are asked for.
+#   scipy>=1.10 - the first scipy installable alongside numpy>=1.26 (the floors job
+#     installs it at that floor).
+filters = ["scipy>=1.10"]
 docs = [
     "sphinx>=5.0",
     "sphinx-rtd-theme>=1.0",

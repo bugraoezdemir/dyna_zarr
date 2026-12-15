@@ -37,7 +37,15 @@ Peak memory depends on the selected region size, the number of threads, the dtyp
 pip install dyna-zarr
 ```
 
-This also installs `dyna-zarr-core`, dyna-zarr's native engine, written in Rust on [zarrs](https://github.com/zarrs/zarrs). dyna-zarr uses it wherever it gives the same values as the Python path. Its filters follow the current scipy release bit for bit. An older scipy can round the weighted sums of its filters in another way (scipy 1.10 on Apple Silicon does): dyna-zarr checks this once per process, and where it finds a difference it keeps the Gaussians, `correlate` and `convolve` on the slower Python path and warns, recommending `pip install --upgrade scipy`. To run everything on the Python path instead, set the environment variable `DYNA_ZARR_ENGINE=0`.
+This also installs `dyna-zarr-core`, dyna-zarr's native engine, written in Rust on [zarrs](https://github.com/zarrs/zarrs). dyna-zarr uses it wherever it gives the same values as the Python path.
+
+The neighbourhood filters (`gaussian_filter`, `median_filter`, `convolve` and the others) and the tile labelling (`label_tiles`, `tile_metadata`) run on `scipy.ndimage`, which comes with the `filters` extra. Without it, these operations raise an error that names the extra when you call them; everything else works without scipy.
+
+```bash
+pip install "dyna-zarr[filters]"
+```
+
+The engine's filters follow the current scipy release bit for bit. An older scipy can round the weighted sums of its filters in another way (scipy 1.10 on Apple Silicon does): dyna-zarr checks this once per process, and where it finds a difference it keeps the Gaussians, `correlate` and `convolve` on the slower Python path and warns, recommending `pip install --upgrade scipy`. To run everything on the Python path instead, set the environment variable `DYNA_ZARR_ENGINE=0`.
 
 Optional GPU support: install the extra matching your CUDA setup.
 
@@ -106,7 +114,7 @@ io.write(result, "output.zarr", zarr_format=3)  # stream to disk
 
 ### Neighborhood filters
 
-Neighborhood filters wrap `scipy.ndimage`. Each requested region includes the halo needed by the filter, so streamed output matches the corresponding whole-array operation, including at region boundaries.
+Neighborhood filters wrap `scipy.ndimage` and need the `filters` extra (see [Installation](#installation)). Each requested region includes the halo needed by the filter, so streamed output matches the corresponding whole-array operation, including at region boundaries.
 
 ```python
 from dyna_zarr import io, operations as ops
@@ -312,24 +320,24 @@ For new processing chains that fit dyna-zarr's slice-based model, using dyna-zar
 ## Requirements and tests
 
 - Python 3.11 or newer.
-- Core dependencies include Zarr, NumPy, SciPy, TensorStore, and tifffile. The optional `zarrista` extra also requires NumPy 2.1 or newer.
+- Core dependencies include Zarr, NumPy, TensorStore, and tifffile. The optional `filters` extra adds SciPy (1.10 or newer). The optional `zarrista` extra also requires NumPy 2.1 or newer.
 - TensorStore 0.1.86 or newer is required. In every earlier release, a write can wait forever when several writes run at once in one process, for example the images of a plate written side by side: TensorStore's thread pool could lose a wakeup, which 0.1.86 fixed. Older releases had further problems too: 0.1.77–0.1.84 crash at process exit after S3 access, and 0.1.85 keeps memory while the coarser levels are built (a 959-plane image of 14040 x 24551 climbed from 2.4 GB to 115 GB). dyna-zarr warns at import when it finds an older TensorStore, which can happen in an environment pip did not update. Upgrade it with `pip install --upgrade "tensorstore>=0.1.86"`.
 
 Run the core tests locally. The engine in `core/` needs a Rust toolchain to build; install it from the source tree first, so that the tests run against the engine of this checkout:
 
 ```bash
 pip install ./core
-pip install -e ".[dev]"
+pip install -e ".[dev,filters]"
 pytest -m "not zarrista and not gpu"
 ```
 
 Run optional backend tests with the corresponding extras:
 
 ```bash
-pip install -e ".[dev,zarrista]"
+pip install -e ".[dev,filters,zarrista]"
 pytest -m zarrista
 
-pip install -e ".[dev,gpu-cu12]"  # choose the CUDA extra for your setup
+pip install -e ".[dev,filters,gpu-cu12]"  # choose the CUDA extra for your setup
 pytest -m gpu                     # requires a CUDA device
 ```
 
