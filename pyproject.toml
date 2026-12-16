@@ -78,9 +78,10 @@ classifiers = [
 #     The floor is 0.0.3 since 0.2.1: its labeler, tile_metadata and tile_tables (Workplan
 #     WP17). dyna still runs on 0.0.2 (it checks for each of them and keeps the Python
 #     path otherwise), so CORE_RANGE stays at 0.0.2.
-#     0.0.4 (released with 0.2.2) only adds Out::write and Out::contiguous_mut to the
-#     Rust arrays crate, for Sources outside dyna (microgate); nothing new reaches Python,
-#     so the floor stays 0.0.3.
+#     The floor is 0.0.4 since 0.2.2, the engine released with it: 0.0.4 only adds
+#     Out::write and Out::contiguous_mut to the Rust arrays crate, for Sources outside
+#     dyna (microgate), and nothing new reaches Python (0.2.2 ran on 0.0.3 in its version
+#     matrix), but the floors job installs this tag's engine and checks the floor exactly.
 # (The unpinned `tensorstore`/`tifffile` used to resolve to 0.1.0 / 0.1.0 at the floor.)
 dependencies = [
     "zarr>=3.1.5",
@@ -88,7 +89,7 @@ dependencies = [
     "numpy>=1.26",
     "tensorstore>=0.1.86",
     "tifffile>=2025.5.21",
-    "dyna-zarr-core>=0.0.3,<0.1",
+    "dyna-zarr-core>=0.0.4,<0.1",
 ]
 
 [project.optional-dependencies]
